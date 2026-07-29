@@ -1,5 +1,10 @@
 using System.ComponentModel;
 using System.Data;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Data;
+using System.Windows.Input;
 using GridQuill.Core;
 using Microsoft.Win32;
 
@@ -10,41 +15,69 @@ public partial class MainWindow : System.Windows.Window
     private const string AppName = "GridQuill";
 
     private readonly DataTable _tableData = new();
-    private TableModel _model = new(
-        headers: ["Column 1"],
-        alignments: [Alignment.None],
-        rows: [[string.Empty]]);
+    private readonly TableEditSession _editSession = new(
+        new TableModel(
+            headers: ["Column 1"],
+            alignments: [Alignment.None],
+            rows: [[string.Empty]]),
+        maxHistory: 20);
 
     private string? _currentFilePath;
     private bool _isDirty;
     private bool _suppressDirtyTracking;
+    private int _contextColumnDisplayIndex = -1;
+
+    private TableModel? _pendingCellEditSnapshot;
+    private TableModel? _pendingColumnReorderSnapshot;
 
     public MainWindow()
     {
         InitializeComponent();
         InitializeCommands();
-        BindModelToGrid(_model);
+        BindModelToGrid(_editSession.Current);
         UpdateUiState();
     }
 
     private void InitializeCommands()
     {
-        CommandBindings.Add(new System.Windows.Input.CommandBinding(
-            System.Windows.Input.ApplicationCommands.Open,
+        CommandBindings.Add(new CommandBinding(
+            ApplicationCommands.Open,
             (_, _) => OpenFromDialog()));
 
-        CommandBindings.Add(new System.Windows.Input.CommandBinding(
-            System.Windows.Input.ApplicationCommands.Save,
+        CommandBindings.Add(new CommandBinding(
+            ApplicationCommands.Save,
             (_, _) => SaveToCurrentPathOrPrompt(),
             (_, e) => e.CanExecute = _tableData.Columns.Count > 0));
 
-        InputBindings.Add(new System.Windows.Input.KeyBinding(
-            System.Windows.Input.ApplicationCommands.Open,
-            new System.Windows.Input.KeyGesture(System.Windows.Input.Key.O, System.Windows.Input.ModifierKeys.Control)));
+        CommandBindings.Add(new CommandBinding(
+            ApplicationCommands.Undo,
+            (_, _) => UndoEdit(),
+            (_, e) => e.CanExecute = _editSession.CanUndo));
 
-        InputBindings.Add(new System.Windows.Input.KeyBinding(
-            System.Windows.Input.ApplicationCommands.Save,
-            new System.Windows.Input.KeyGesture(System.Windows.Input.Key.S, System.Windows.Input.ModifierKeys.Control)));
+        CommandBindings.Add(new CommandBinding(
+            ApplicationCommands.Redo,
+            (_, _) => RedoEdit(),
+            (_, e) => e.CanExecute = _editSession.CanRedo));
+
+        InputBindings.Add(new KeyBinding(
+            ApplicationCommands.Open,
+            new KeyGesture(Key.O, ModifierKeys.Control)));
+
+        InputBindings.Add(new KeyBinding(
+            ApplicationCommands.Save,
+            new KeyGesture(Key.S, ModifierKeys.Control)));
+
+        InputBindings.Add(new KeyBinding(
+            ApplicationCommands.Undo,
+            new KeyGesture(Key.Z, ModifierKeys.Control)));
+
+        InputBindings.Add(new KeyBinding(
+            ApplicationCommands.Redo,
+            new KeyGesture(Key.Y, ModifierKeys.Control)));
+
+        InputBindings.Add(new KeyBinding(
+            ApplicationCommands.Redo,
+            new KeyGesture(Key.Z, ModifierKeys.Control | ModifierKeys.Shift)));
     }
 
     private void OpenFromDialog()
@@ -117,10 +150,11 @@ public partial class MainWindow : System.Windows.Window
         {
             CommitPendingEdit();
             var updated = BuildModelFromGrid();
-            var markdown = GfmTableSerializer.Serialize(updated);
+            _editSession.ReplaceCurrent(updated, recordHistory: false);
+
+            var markdown = GfmTableSerializer.Serialize(_editSession.Current);
             File.WriteAllText(path, markdown);
 
-            _model = updated;
             _currentFilePath = path;
             _isDirty = false;
             UpdateUiState();
@@ -140,17 +174,19 @@ public partial class MainWindow : System.Windows.Window
 
     private void LoadModel(TableModel parsed, string path)
     {
-        _model = CloneAndNormalize(parsed);
+        var normalized = CloneAndNormalize(parsed);
+        _editSession.ReplaceCurrent(normalized, recordHistory: false);
+
         _currentFilePath = path;
         _isDirty = false;
 
-        BindModelToGrid(_model);
+        BindModelToGrid(_editSession.Current);
         UpdateUiState();
     }
 
     private static TableModel CloneAndNormalize(TableModel source)
     {
-        var clone = new TableModel(source.Headers, source.Alignments, source.Rows);
+        var clone = source.Clone();
         clone.NormalizeInPlace();
         return clone;
     }
@@ -163,21 +199,27 @@ public partial class MainWindow : System.Windows.Window
             _tableData.Clear();
             _tableData.Columns.Clear();
 
-            model.NormalizeInPlace();
-            var columnCount = Math.Max(1, model.ColumnCount);
+            var working = model.Clone();
+            working.NormalizeInPlace();
+
+            var columnCount = Math.Max(1, working.ColumnCount);
 
             var namesInUse = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (var i = 0; i < columnCount; i++)
             {
-                var preferred = i < model.Headers.Count && !string.IsNullOrWhiteSpace(model.Headers[i])
-                    ? model.Headers[i]
+                var preferred = i < working.Headers.Count && !string.IsNullOrWhiteSpace(working.Headers[i])
+                    ? working.Headers[i]
                     : $"Column {i + 1}";
 
-                var name = MakeUniqueColumnName(preferred, namesInUse);
-                _tableData.Columns.Add(name, typeof(string));
+                var columnName = MakeUniqueColumnName(preferred, namesInUse);
+                var column = _tableData.Columns.Add(columnName, typeof(string));
+                column.Caption = columnName;
+                column.ExtendedProperties["Alignment"] = i < working.Alignments.Count
+                    ? working.Alignments[i]
+                    : Alignment.None;
             }
 
-            foreach (var row in model.Rows)
+            foreach (var row in working.Rows)
             {
                 var record = _tableData.NewRow();
                 for (var c = 0; c < columnCount; c++)
@@ -190,16 +232,21 @@ public partial class MainWindow : System.Windows.Window
 
             if (_tableData.Rows.Count == 0)
             {
-                var record = _tableData.NewRow();
+                var blankRow = _tableData.NewRow();
                 for (var c = 0; c < columnCount; c++)
                 {
-                    record[c] = string.Empty;
+                    blankRow[c] = string.Empty;
                 }
 
-                _tableData.Rows.Add(record);
+                _tableData.Rows.Add(blankRow);
             }
 
             TableGrid.ItemsSource = _tableData.DefaultView;
+
+            foreach (var column in TableGrid.Columns)
+            {
+                column.DisplayIndex = Math.Clamp(column.DisplayIndex, 0, TableGrid.Columns.Count - 1);
+            }
         }
         finally
         {
@@ -235,32 +282,28 @@ public partial class MainWindow : System.Windows.Window
 
     private TableModel BuildModelFromGrid()
     {
-        var columnCount = _tableData.Columns.Count;
+        var orderedColumnNames = GetOrderedColumnNames();
+        var columnCount = orderedColumnNames.Count;
 
         var headers = new List<string>(capacity: columnCount);
         var alignments = new List<Alignment>(capacity: columnCount);
 
-        for (var i = 0; i < columnCount; i++)
+        foreach (var columnName in orderedColumnNames)
         {
-            if (i < _model.Headers.Count)
-            {
-                headers.Add(_model.Headers[i]);
-            }
-            else
-            {
-                headers.Add(_tableData.Columns[i].ColumnName);
-            }
+            var gridColumn = FindGridColumnByName(columnName);
+            var header = gridColumn?.Header?.ToString();
 
-            alignments.Add(i < _model.Alignments.Count ? _model.Alignments[i] : Alignment.None);
+            headers.Add(string.IsNullOrWhiteSpace(header) ? columnName : header);
+            alignments.Add(GetAlignmentForColumn(columnName));
         }
 
         var rows = new List<List<string>>(capacity: _tableData.Rows.Count);
         foreach (DataRow row in _tableData.Rows)
         {
             var values = new List<string>(capacity: columnCount);
-            for (var i = 0; i < columnCount; i++)
+            foreach (var columnName in orderedColumnNames)
             {
-                values.Add(row[i]?.ToString() ?? string.Empty);
+                values.Add(row[columnName]?.ToString() ?? string.Empty);
             }
 
             rows.Add(values);
@@ -271,10 +314,65 @@ public partial class MainWindow : System.Windows.Window
         return model;
     }
 
+    private List<string> GetOrderedColumnNames()
+    {
+        var names = new List<string>();
+
+        foreach (var column in TableGrid.Columns.OrderBy(c => c.DisplayIndex))
+        {
+            var name = ResolveColumnName(column);
+            if (!string.IsNullOrWhiteSpace(name) && _tableData.Columns.Contains(name))
+            {
+                names.Add(name);
+            }
+        }
+
+        if (names.Count == 0)
+        {
+            names.AddRange(_tableData.Columns.Cast<DataColumn>().Select(c => c.ColumnName));
+        }
+
+        return names;
+    }
+
+    private static string? ResolveColumnName(DataGridColumn column)
+    {
+        if (column is DataGridBoundColumn boundColumn &&
+            boundColumn.Binding is Binding binding &&
+            !string.IsNullOrWhiteSpace(binding.Path?.Path))
+        {
+            return binding.Path.Path;
+        }
+
+        if (!string.IsNullOrWhiteSpace(column.SortMemberPath))
+        {
+            return column.SortMemberPath;
+        }
+
+        return column.Header?.ToString();
+    }
+
+    private DataGridColumn? FindGridColumnByName(string columnName)
+    {
+        return TableGrid.Columns.FirstOrDefault(
+            column => string.Equals(ResolveColumnName(column), columnName, StringComparison.Ordinal));
+    }
+
+    private Alignment GetAlignmentForColumn(string columnName)
+    {
+        if (!_tableData.Columns.Contains(columnName))
+        {
+            return Alignment.None;
+        }
+
+        var value = _tableData.Columns[columnName].ExtendedProperties["Alignment"];
+        return value is Alignment alignment ? alignment : Alignment.None;
+    }
+
     private void CommitPendingEdit()
     {
-        TableGrid.CommitEdit(System.Windows.Controls.DataGridEditingUnit.Cell, true);
-        TableGrid.CommitEdit(System.Windows.Controls.DataGridEditingUnit.Row, true);
+        TableGrid.CommitEdit(DataGridEditingUnit.Cell, true);
+        TableGrid.CommitEdit(DataGridEditingUnit.Row, true);
     }
 
     private bool PromptToSaveUnsavedChanges()
@@ -323,22 +421,446 @@ public partial class MainWindow : System.Windows.Window
         var dirtyLabel = _isDirty ? " · Unsaved changes" : string.Empty;
 
         StatusTextBlock.Text = $"{location} · {sizeLabel}{dirtyLabel}";
+        CommandManager.InvalidateRequerySuggested();
     }
 
-    private void TableGrid_CellEditEnding(
-        object sender,
-        System.Windows.Controls.DataGridCellEditEndingEventArgs e)
+    private void ApplyModelMutation(Action<TableEditSession> mutation)
     {
-        if (e.EditAction == System.Windows.Controls.DataGridEditAction.Commit)
+        CommitPendingEdit();
+
+        var currentGridModel = BuildModelFromGrid();
+        _editSession.ReplaceCurrent(currentGridModel, recordHistory: false);
+
+        var before = _editSession.Current.Clone();
+        mutation(_editSession);
+
+        if (before.ContentEquals(_editSession.Current))
         {
-            MarkDirty();
+            return;
+        }
+
+        BindModelToGrid(_editSession.Current);
+        MarkDirty();
+    }
+
+    private void CommitGridChangeToHistory(TableModel before)
+    {
+        var after = BuildModelFromGrid();
+        if (before.ContentEquals(after))
+        {
+            return;
+        }
+
+        _editSession.ReplaceCurrent(before, recordHistory: false);
+        _editSession.ReplaceCurrent(after, recordHistory: true);
+        MarkDirty();
+    }
+
+    private int GetCurrentRowIndex()
+    {
+        var item = TableGrid.CurrentItem;
+        if (item is null && TableGrid.SelectedCells.Count > 0)
+        {
+            item = TableGrid.SelectedCells[0].Item;
+        }
+
+        if (item is null)
+        {
+            return -1;
+        }
+
+        return TableGrid.Items.IndexOf(item);
+    }
+
+    private int GetCurrentColumnDisplayIndex()
+    {
+        if (_contextColumnDisplayIndex >= 0)
+        {
+            return _contextColumnDisplayIndex;
+        }
+
+        return TableGrid.CurrentCell.Column?.DisplayIndex ?? -1;
+    }
+
+    private bool TryGetColumnNameByDisplayIndex(int displayIndex, out string columnName)
+    {
+        columnName = string.Empty;
+
+        var column = TableGrid.Columns.FirstOrDefault(c => c.DisplayIndex == displayIndex);
+        if (column is null)
+        {
+            return false;
+        }
+
+        var name = ResolveColumnName(column);
+        if (string.IsNullOrWhiteSpace(name) || !_tableData.Columns.Contains(name))
+        {
+            return false;
+        }
+
+        columnName = name;
+        return true;
+    }
+
+    private void UndoEdit()
+    {
+        CommitPendingEdit();
+        if (!_editSession.Undo())
+        {
+            return;
+        }
+
+        BindModelToGrid(_editSession.Current);
+        MarkDirty();
+    }
+
+    private void RedoEdit()
+    {
+        CommitPendingEdit();
+        if (!_editSession.Redo())
+        {
+            return;
+        }
+
+        BindModelToGrid(_editSession.Current);
+        MarkDirty();
+    }
+
+    private void InsertRowAbove()
+    {
+        var index = GetCurrentRowIndex();
+        if (index < 0)
+        {
+            index = 0;
+        }
+
+        ApplyModelMutation(session => session.InsertRow(index));
+    }
+
+    private void InsertRowBelow()
+    {
+        var index = GetCurrentRowIndex();
+        if (index < 0)
+        {
+            index = _tableData.Rows.Count;
+        }
+        else
+        {
+            index += 1;
+        }
+
+        ApplyModelMutation(session => session.InsertRow(index));
+    }
+
+    private void DeleteCurrentRow()
+    {
+        var rowIndex = GetCurrentRowIndex();
+        if (rowIndex < 0 || rowIndex >= _tableData.Rows.Count)
+        {
+            return;
+        }
+
+        ApplyModelMutation(session => session.DeleteRow(rowIndex));
+    }
+
+    private void MoveCurrentRowUp()
+    {
+        var rowIndex = GetCurrentRowIndex();
+        if (rowIndex <= 0)
+        {
+            return;
+        }
+
+        ApplyModelMutation(session => session.MoveRow(rowIndex, rowIndex - 1));
+    }
+
+    private void MoveCurrentRowDown()
+    {
+        var rowIndex = GetCurrentRowIndex();
+        if (rowIndex < 0 || rowIndex >= _tableData.Rows.Count - 1)
+        {
+            return;
+        }
+
+        ApplyModelMutation(session => session.MoveRow(rowIndex, rowIndex + 1));
+    }
+
+    private void InsertColumnLeft()
+    {
+        var index = GetCurrentColumnDisplayIndex();
+        if (index < 0)
+        {
+            index = 0;
+        }
+
+        ApplyModelMutation(session => session.InsertColumn(index));
+    }
+
+    private void InsertColumnRight()
+    {
+        var index = GetCurrentColumnDisplayIndex();
+        if (index < 0)
+        {
+            index = _tableData.Columns.Count;
+        }
+        else
+        {
+            index += 1;
+        }
+
+        ApplyModelMutation(session => session.InsertColumn(index));
+    }
+
+    private void DeleteCurrentColumn()
+    {
+        var index = GetCurrentColumnDisplayIndex();
+        if (index < 0)
+        {
+            return;
+        }
+
+        ApplyModelMutation(session => session.DeleteColumn(index));
+    }
+
+    private void MoveCurrentColumnLeft()
+    {
+        var index = GetCurrentColumnDisplayIndex();
+        if (index <= 0)
+        {
+            return;
+        }
+
+        ApplyModelMutation(session => session.MoveColumn(index, index - 1));
+    }
+
+    private void MoveCurrentColumnRight()
+    {
+        var index = GetCurrentColumnDisplayIndex();
+        if (index < 0 || index >= _tableData.Columns.Count - 1)
+        {
+            return;
+        }
+
+        ApplyModelMutation(session => session.MoveColumn(index, index + 1));
+    }
+
+    private void RenameCurrentColumnHeader()
+    {
+        var displayIndex = GetCurrentColumnDisplayIndex();
+        if (displayIndex < 0)
+        {
+            return;
+        }
+
+        if (!TryGetColumnNameByDisplayIndex(displayIndex, out var columnName))
+        {
+            return;
+        }
+
+        var current = FindGridColumnByName(columnName)?.Header?.ToString() ?? columnName;
+        var renamed = PromptForText("Rename Header", "Column header:", current);
+        if (renamed is null)
+        {
+            return;
+        }
+
+        var trimmed = renamed.Trim();
+        if (trimmed.Length == 0)
+        {
+            trimmed = "Column";
+        }
+
+        ApplyModelMutation(session => session.RenameHeader(displayIndex, trimmed));
+    }
+
+    private void SetCurrentColumnAlignment(Alignment alignment)
+    {
+        var displayIndex = GetCurrentColumnDisplayIndex();
+        if (displayIndex < 0)
+        {
+            return;
+        }
+
+        ApplyModelMutation(session => session.SetAlignment(displayIndex, alignment));
+    }
+
+    private string? PromptForText(string title, string prompt, string initialValue)
+    {
+        var dialog = new System.Windows.Window
+        {
+            Title = title,
+            Owner = this,
+            WindowStartupLocation = System.Windows.WindowStartupLocation.CenterOwner,
+            SizeToContent = System.Windows.SizeToContent.WidthAndHeight,
+            ResizeMode = System.Windows.ResizeMode.NoResize,
+            WindowStyle = System.Windows.WindowStyle.ToolWindow,
+            ShowInTaskbar = false
+        };
+
+        var panel = new StackPanel
+        {
+            Margin = new System.Windows.Thickness(14),
+            Orientation = Orientation.Vertical
+        };
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = prompt,
+            Margin = new System.Windows.Thickness(0, 0, 0, 8)
+        });
+
+        var textBox = new TextBox
+        {
+            MinWidth = 320,
+            Text = initialValue,
+            Margin = new System.Windows.Thickness(0, 0, 0, 12)
+        };
+        panel.Children.Add(textBox);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Right
+        };
+
+        var okButton = new Button
+        {
+            Content = "OK",
+            IsDefault = true,
+            MinWidth = 84,
+            Margin = new System.Windows.Thickness(0, 0, 8, 0)
+        };
+
+        var cancelButton = new Button
+        {
+            Content = "Cancel",
+            IsCancel = true,
+            MinWidth = 84
+        };
+
+        okButton.Click += (_, _) => dialog.DialogResult = true;
+        buttons.Children.Add(okButton);
+        buttons.Children.Add(cancelButton);
+        panel.Children.Add(buttons);
+
+        dialog.Content = panel;
+
+        dialog.Loaded += (_, _) =>
+        {
+            textBox.Focus();
+            textBox.SelectAll();
+        };
+
+        return dialog.ShowDialog() == true ? textBox.Text : null;
+    }
+
+    private void TableGrid_AutoGeneratingColumn(object? sender, DataGridAutoGeneratingColumnEventArgs e)
+    {
+        if (_tableData.Columns.Contains(e.PropertyName))
+        {
+            var column = _tableData.Columns[e.PropertyName];
+            e.Column.Header = column.Caption;
         }
     }
 
-    private void TableGrid_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    private void TableGrid_BeginningEdit(object sender, DataGridBeginningEditEventArgs e)
     {
-        if (e.Key != System.Windows.Input.Key.Enter ||
-            System.Windows.Input.Keyboard.Modifiers != System.Windows.Input.ModifierKeys.None)
+        if (_suppressDirtyTracking)
+        {
+            return;
+        }
+
+        _pendingCellEditSnapshot = BuildModelFromGrid();
+    }
+
+    private void TableGrid_CellEditEnding(object sender, DataGridCellEditEndingEventArgs e)
+    {
+        if (e.EditAction != DataGridEditAction.Commit)
+        {
+            _pendingCellEditSnapshot = null;
+            return;
+        }
+
+        var before = _pendingCellEditSnapshot;
+        _pendingCellEditSnapshot = null;
+        if (before is null)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(() => CommitGridChangeToHistory(before));
+    }
+
+    private void TableGrid_ColumnReordering(object sender, DataGridColumnReorderingEventArgs e)
+    {
+        if (_suppressDirtyTracking)
+        {
+            return;
+        }
+
+        _pendingColumnReorderSnapshot = BuildModelFromGrid();
+    }
+
+    private void TableGrid_ColumnReordered(object sender, DataGridColumnEventArgs e)
+    {
+        var before = _pendingColumnReorderSnapshot;
+        _pendingColumnReorderSnapshot = null;
+
+        if (before is null)
+        {
+            return;
+        }
+
+        CommitGridChangeToHistory(before);
+    }
+
+    private void TableGrid_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var modifiers = Keyboard.Modifiers;
+
+        if (modifiers == ModifierKeys.Control && IsPlusKey(e.Key))
+        {
+            InsertRowBelow();
+            e.Handled = true;
+            return;
+        }
+
+        if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && IsPlusKey(e.Key))
+        {
+            InsertColumnRight();
+            e.Handled = true;
+            return;
+        }
+
+        if (modifiers == ModifierKeys.Control && IsMinusKey(e.Key))
+        {
+            DeleteCurrentRow();
+            e.Handled = true;
+            return;
+        }
+
+        if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && IsMinusKey(e.Key))
+        {
+            DeleteCurrentColumn();
+            e.Handled = true;
+            return;
+        }
+
+        if (modifiers == ModifierKeys.Alt && e.Key == Key.Up)
+        {
+            MoveCurrentRowUp();
+            e.Handled = true;
+            return;
+        }
+
+        if (modifiers == ModifierKeys.Alt && e.Key == Key.Down)
+        {
+            MoveCurrentRowDown();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key != Key.Enter || modifiers != ModifierKeys.None)
         {
             return;
         }
@@ -377,7 +899,7 @@ public partial class MainWindow : System.Windows.Window
 
         var nextItem = TableGrid.Items[nextRowIndex];
         var nextColumn = orderedColumns[columnIndex];
-        var nextCell = new System.Windows.Controls.DataGridCellInfo(nextItem, nextColumn);
+        var nextCell = new DataGridCellInfo(nextItem, nextColumn);
 
         TableGrid.CurrentCell = nextCell;
         TableGrid.SelectedCells.Clear();
@@ -386,6 +908,56 @@ public partial class MainWindow : System.Windows.Window
         TableGrid.Focus();
         TableGrid.BeginEdit();
     }
+
+    private static bool IsPlusKey(Key key)
+    {
+        return key is Key.OemPlus or Key.Add;
+    }
+
+    private static bool IsMinusKey(Key key)
+    {
+        return key is Key.OemMinus or Key.Subtract;
+    }
+
+    private void ColumnHeaderContextMenu_Opened(object sender, RoutedEventArgs e)
+    {
+        _contextColumnDisplayIndex = -1;
+
+        if (sender is ContextMenu { PlacementTarget: DataGridColumnHeader header })
+        {
+            _contextColumnDisplayIndex = header.Column.DisplayIndex;
+        }
+    }
+
+    private void InsertRowAboveMenuItem_Click(object sender, RoutedEventArgs e) => InsertRowAbove();
+
+    private void InsertRowBelowMenuItem_Click(object sender, RoutedEventArgs e) => InsertRowBelow();
+
+    private void DeleteRowMenuItem_Click(object sender, RoutedEventArgs e) => DeleteCurrentRow();
+
+    private void MoveRowUpMenuItem_Click(object sender, RoutedEventArgs e) => MoveCurrentRowUp();
+
+    private void MoveRowDownMenuItem_Click(object sender, RoutedEventArgs e) => MoveCurrentRowDown();
+
+    private void InsertColumnLeftMenuItem_Click(object sender, RoutedEventArgs e) => InsertColumnLeft();
+
+    private void InsertColumnRightMenuItem_Click(object sender, RoutedEventArgs e) => InsertColumnRight();
+
+    private void DeleteColumnMenuItem_Click(object sender, RoutedEventArgs e) => DeleteCurrentColumn();
+
+    private void MoveColumnLeftMenuItem_Click(object sender, RoutedEventArgs e) => MoveCurrentColumnLeft();
+
+    private void MoveColumnRightMenuItem_Click(object sender, RoutedEventArgs e) => MoveCurrentColumnRight();
+
+    private void RenameHeaderMenuItem_Click(object sender, RoutedEventArgs e) => RenameCurrentColumnHeader();
+
+    private void AlignLeftMenuItem_Click(object sender, RoutedEventArgs e) => SetCurrentColumnAlignment(Alignment.Left);
+
+    private void AlignCenterMenuItem_Click(object sender, RoutedEventArgs e) => SetCurrentColumnAlignment(Alignment.Center);
+
+    private void AlignRightMenuItem_Click(object sender, RoutedEventArgs e) => SetCurrentColumnAlignment(Alignment.Right);
+
+    private void AlignNoneMenuItem_Click(object sender, RoutedEventArgs e) => SetCurrentColumnAlignment(Alignment.None);
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {

@@ -7,6 +7,39 @@
         MinHeight="420"
         MinWidth="700"
         Closing="Window_Closing">
+  <Window.Resources>
+    <ContextMenu x:Key="GridContextMenu">
+      <MenuItem Header="Insert Row Above" Click="InsertRowAboveMenuItem_Click" />
+      <MenuItem Header="Insert Row Below" Click="InsertRowBelowMenuItem_Click" />
+      <MenuItem Header="Delete Row" Click="DeleteRowMenuItem_Click" />
+      <Separator />
+      <MenuItem Header="Move Row Up" Click="MoveRowUpMenuItem_Click" />
+      <MenuItem Header="Move Row Down" Click="MoveRowDownMenuItem_Click" />
+    </ContextMenu>
+
+    <ContextMenu x:Key="ColumnHeaderContextMenu" Opened="ColumnHeaderContextMenu_Opened">
+      <MenuItem Header="Rename Header..." Click="RenameHeaderMenuItem_Click" />
+      <Separator />
+      <MenuItem Header="Alignment">
+        <MenuItem Header="Left" Click="AlignLeftMenuItem_Click" />
+        <MenuItem Header="Center" Click="AlignCenterMenuItem_Click" />
+        <MenuItem Header="Right" Click="AlignRightMenuItem_Click" />
+        <MenuItem Header="None" Click="AlignNoneMenuItem_Click" />
+      </MenuItem>
+      <Separator />
+      <MenuItem Header="Insert Column Left" Click="InsertColumnLeftMenuItem_Click" />
+      <MenuItem Header="Insert Column Right" Click="InsertColumnRightMenuItem_Click" />
+      <MenuItem Header="Delete Column" Click="DeleteColumnMenuItem_Click" />
+      <Separator />
+      <MenuItem Header="Move Column Left" Click="MoveColumnLeftMenuItem_Click" />
+      <MenuItem Header="Move Column Right" Click="MoveColumnRightMenuItem_Click" />
+    </ContextMenu>
+
+    <Style TargetType="DataGridColumnHeader">
+      <Setter Property="ContextMenu" Value="{StaticResource ColumnHeaderContextMenu}" />
+    </Style>
+  </Window.Resources>
+
   <DockPanel>
     <Menu DockPanel.Dock="Top">
       <MenuItem Header="_File">
@@ -14,6 +47,17 @@
         <MenuItem Command="ApplicationCommands.Save" Header="_Save" InputGestureText="Ctrl+S" />
         <Separator />
         <MenuItem Header="E_xit" Click="ExitMenuItem_Click" />
+      </MenuItem>
+
+      <MenuItem Header="_Edit">
+        <MenuItem Command="ApplicationCommands.Undo" Header="_Undo" InputGestureText="Ctrl+Z" />
+        <MenuItem Command="ApplicationCommands.Redo" Header="_Redo" InputGestureText="Ctrl+Y" />
+        <Separator />
+        <MenuItem Header="Insert Row Below" InputGestureText="Ctrl+Plus" Click="InsertRowBelowMenuItem_Click" />
+        <MenuItem Header="Delete Row" InputGestureText="Ctrl+Minus" Click="DeleteRowMenuItem_Click" />
+        <Separator />
+        <MenuItem Header="Insert Column Right" InputGestureText="Ctrl+Shift+Plus" Click="InsertColumnRightMenuItem_Click" />
+        <MenuItem Header="Delete Column" InputGestureText="Ctrl+Shift+Minus" Click="DeleteColumnMenuItem_Click" />
       </MenuItem>
     </Menu>
 
@@ -32,14 +76,19 @@
               AutoGenerateColumns="True"
               CanUserAddRows="False"
               CanUserDeleteRows="False"
-              CanUserReorderColumns="False"
+              CanUserReorderColumns="True"
               CanUserResizeRows="False"
               GridLinesVisibility="All"
               HeadersVisibility="Column"
               SelectionUnit="Cell"
               SelectionMode="Extended"
               ClipboardCopyMode="IncludeHeader"
+              ContextMenu="{StaticResource GridContextMenu}"
+              AutoGeneratingColumn="TableGrid_AutoGeneratingColumn"
+              BeginningEdit="TableGrid_BeginningEdit"
               CellEditEnding="TableGrid_CellEditEnding"
+              ColumnReordering="TableGrid_ColumnReordering"
+              ColumnReordered="TableGrid_ColumnReordered"
               PreviewKeyDown="TableGrid_PreviewKeyDown"
               KeyboardNavigation.TabNavigation="Cycle" />
   </DockPanel>
