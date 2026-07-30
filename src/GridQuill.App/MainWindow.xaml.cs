@@ -125,6 +125,169 @@ public partial class MainWindow : System.Windows.Window
         }
     }
 
+    private void ImportCsvTsvFromDialog()
+    {
+        if (!PromptToSaveUnsavedChanges())
+        {
+            return;
+        }
+
+        var dialog = new OpenFileDialog
+        {
+            Title = "Import CSV/TSV",
+            Filter = "Delimited files (*.csv;*.tsv;*.txt)|*.csv;*.tsv;*.txt|CSV files (*.csv)|*.csv|TSV files (*.tsv)|*.tsv|All files (*.*)|*.*"
+        };
+
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        try
+        {
+            var input = File.ReadAllText(dialog.FileName);
+            if (!TryParseImportedTable(input, dialog.FileName, out var parsed))
+            {
+                System.Windows.MessageBox.Show(
+                    this,
+                    "No delimited table was detected. Expected CSV, TSV, or Markdown table text.",
+                    AppName,
+                    System.Windows.MessageBoxButton.OK,
+                    System.Windows.MessageBoxImage.Warning);
+                return;
+            }
+
+            LoadModel(parsed, path: null, isDirty: true);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"Failed to import file:\n{ex.Message}",
+                AppName,
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Error);
+        }
+    }
+
+    private void ExportCsvToDialog()
+    {
+        try
+        {
+            CommitPendingEdit();
+            var model = BuildModelFromGrid();
+
+            var dialog = new SaveFileDialog
+            {
+                Title = "Export CSV",
+                Filter = "CSV files (*.csv)|*.csv|All files (*.*)|*.*",
+                AddExtension = true,
+                DefaultExt = ".csv",
+                FileName = string.IsNullOrWhiteSpace(_currentFilePath)
+                    ? "table.csv"
+                    : $"{Path.GetFileNameWithoutExtension(_currentFilePath)}.csv"
+            };
+
+            if (dialog.ShowDialog(this) != true)
+            {
+                return;
+            }
+
+            var csv = DelimitedTableInterop.SerializeCsv(model);
+            File.WriteAllText(dialog.FileName, csv);
+
+            StatusTextBlock.Text = $"Exported CSV: {dialog.FileName}";
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"Failed to export CSV:\n{ex.Message}",
+                AppName,
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Error);
+        }
+    }
+
+    private void PasteAsTableFromClipboard()
+    {
+        if (!PromptToSaveUnsavedChanges())
+        {
+            return;
+        }
+
+        try
+        {
+            if (!Clipboard.ContainsText())
+            {
+                System.Windows.MessageBox.Show(
+                    this,
+                    "Clipboard does not contain text.",
+                    AppName,
+                    System.Windows.MessageBoxButton.OK,
+                    System.Windows.MessageBoxImage.Information);
+                return;
+            }
+
+            var input = Clipboard.GetText();
+            if (!DelimitedTableInterop.TryParseClipboardTable(input, out var parsed, out var format))
+            {
+                System.Windows.MessageBox.Show(
+                    this,
+                    "Clipboard text is not a detected TSV, CSV, or Markdown table.",
+                    AppName,
+                    System.Windows.MessageBoxButton.OK,
+                    System.Windows.MessageBoxImage.Warning);
+                return;
+            }
+
+            LoadModel(parsed, path: null, isDirty: true);
+            StatusTextBlock.Text = $"Pasted {format} table from clipboard";
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"Failed to paste table:\n{ex.Message}",
+                AppName,
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Error);
+        }
+    }
+
+    private void CopyAsMarkdownToClipboard()
+    {
+        try
+        {
+            CommitPendingEdit();
+            var model = BuildModelFromGrid();
+            var markdown = GfmTableSerializer.Serialize(model);
+            Clipboard.SetText(markdown);
+            StatusTextBlock.Text = "Copied table as Markdown to clipboard";
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"Failed to copy Markdown:\n{ex.Message}",
+                AppName,
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Error);
+        }
+    }
+
+    private static bool TryParseImportedTable(string input, string fileName, out TableModel parsed)
+    {
+        var extension = Path.GetExtension(fileName).ToLowerInvariant();
+
+        return extension switch
+        {
+            ".tsv" => DelimitedTableInterop.TryParseDelimited(input, '\t', out parsed),
+            ".csv" => DelimitedTableInterop.TryParseDelimited(input, ',', out parsed),
+            _ => DelimitedTableInterop.TryParseClipboardTable(input, out parsed, out _)
+        };
+    }
+
     private bool SaveToCurrentPathOrPrompt()
     {
         var path = _currentFilePath;
@@ -172,13 +335,13 @@ public partial class MainWindow : System.Windows.Window
         }
     }
 
-    private void LoadModel(TableModel parsed, string path)
+    private void LoadModel(TableModel parsed, string? path, bool isDirty = false)
     {
         var normalized = CloneAndNormalize(parsed);
         _editSession.ReplaceCurrent(normalized, recordHistory: false);
 
         _currentFilePath = path;
-        _isDirty = false;
+        _isDirty = isDirty;
 
         BindModelToGrid(_editSession.Current);
         UpdateUiState();
@@ -818,6 +981,20 @@ public partial class MainWindow : System.Windows.Window
     {
         var modifiers = Keyboard.Modifiers;
 
+        if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.V)
+        {
+            PasteAsTableFromClipboard();
+            e.Handled = true;
+            return;
+        }
+
+        if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.C)
+        {
+            CopyAsMarkdownToClipboard();
+            e.Handled = true;
+            return;
+        }
+
         if (modifiers == ModifierKeys.Control && IsPlusKey(e.Key))
         {
             InsertRowBelow();
@@ -928,6 +1105,14 @@ public partial class MainWindow : System.Windows.Window
             _contextColumnDisplayIndex = header.Column.DisplayIndex;
         }
     }
+
+    private void ImportCsvTsvMenuItem_Click(object sender, RoutedEventArgs e) => ImportCsvTsvFromDialog();
+
+    private void ExportCsvMenuItem_Click(object sender, RoutedEventArgs e) => ExportCsvToDialog();
+
+    private void PasteAsTableMenuItem_Click(object sender, RoutedEventArgs e) => PasteAsTableFromClipboard();
+
+    private void CopyAsMarkdownMenuItem_Click(object sender, RoutedEventArgs e) => CopyAsMarkdownToClipboard();
 
     private void InsertRowAboveMenuItem_Click(object sender, RoutedEventArgs e) => InsertRowAbove();
 

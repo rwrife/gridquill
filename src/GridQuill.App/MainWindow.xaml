@@ -44,7 +44,10 @@
     <Menu DockPanel.Dock="Top">
       <MenuItem Header="_File">
         <MenuItem Command="ApplicationCommands.Open" Header="_Open..." InputGestureText="Ctrl+O" />
+        <MenuItem Header="_Import CSV/TSV..." Click="ImportCsvTsvMenuItem_Click" />
+        <Separator />
         <MenuItem Command="ApplicationCommands.Save" Header="_Save" InputGestureText="Ctrl+S" />
+        <MenuItem Header="_Export CSV..." Click="ExportCsvMenuItem_Click" />
         <Separator />
         <MenuItem Header="E_xit" Click="ExitMenuItem_Click" />
       </MenuItem>
@@ -52,6 +55,9 @@
       <MenuItem Header="_Edit">
         <MenuItem Command="ApplicationCommands.Undo" Header="_Undo" InputGestureText="Ctrl+Z" />
         <MenuItem Command="ApplicationCommands.Redo" Header="_Redo" InputGestureText="Ctrl+Y" />
+        <Separator />
+        <MenuItem Header="Paste as Table" InputGestureText="Ctrl+Shift+V" Click="PasteAsTableMenuItem_Click" />
+        <MenuItem Header="Copy as Markdown" InputGestureText="Ctrl+Shift+C" Click="CopyAsMarkdownMenuItem_Click" />
         <Separator />
         <MenuItem Header="Insert Row Below" InputGestureText="Ctrl+Plus" Click="InsertRowBelowMenuItem_Click" />
         <MenuItem Header="Delete Row" InputGestureText="Ctrl+Minus" Click="DeleteRowMenuItem_Click" />
