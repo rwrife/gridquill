@@ -33,6 +33,11 @@
       <Separator />
       <MenuItem Header="Move Column Left" Click="MoveColumnLeftMenuItem_Click" />
       <MenuItem Header="Move Column Right" Click="MoveColumnRightMenuItem_Click" />
+      <Separator />
+      <MenuItem Header="Sort View Ascending" Click="SortViewAscendingMenuItem_Click" />
+      <MenuItem Header="Sort View Descending" Click="SortViewDescendingMenuItem_Click" />
+      <MenuItem Header="Apply Sort to Table" Click="ApplySortViewMenuItem_Click" />
+      <MenuItem Header="Clear Sort View" Click="ClearSortViewMenuItem_Click" />
     </ContextMenu>
 
     <Style TargetType="DataGridColumnHeader">
@@ -58,6 +63,7 @@
         <Separator />
         <MenuItem Header="Paste as Table" InputGestureText="Ctrl+Shift+V" Click="PasteAsTableMenuItem_Click" />
         <MenuItem Header="Copy as Markdown" InputGestureText="Ctrl+Shift+C" Click="CopyAsMarkdownMenuItem_Click" />
+        <MenuItem Header="Find/Replace..." InputGestureText="Ctrl+H" Click="FindReplaceMenuItem_Click" />
         <Separator />
         <MenuItem Header="Insert Row Below" InputGestureText="Ctrl+Plus" Click="InsertRowBelowMenuItem_Click" />
         <MenuItem Header="Delete Row" InputGestureText="Ctrl+Minus" Click="DeleteRowMenuItem_Click" />

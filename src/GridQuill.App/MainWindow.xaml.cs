@@ -30,6 +30,12 @@ public partial class MainWindow : System.Windows.Window
     private TableModel? _pendingCellEditSnapshot;
     private TableModel? _pendingColumnReorderSnapshot;
 
+    private MarkdownDocument? _loadedDocument;
+    private int _selectedTableIndex = -1;
+
+    private string? _activeSortColumnName;
+    private bool _activeSortAscending = true;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -101,7 +107,9 @@ public partial class MainWindow : System.Windows.Window
         try
         {
             var markdown = File.ReadAllText(dialog.FileName);
-            if (!GfmTableParser.TryParse(markdown, out var parsed))
+            var document = MarkdownDocument.Parse(markdown);
+
+            if (document.Tables.Count == 0)
             {
                 System.Windows.MessageBox.Show(
                     this,
@@ -112,7 +120,14 @@ public partial class MainWindow : System.Windows.Window
                 return;
             }
 
-            LoadModel(parsed, dialog.FileName);
+            var selectedIndex = PromptForTableSelection(document.Tables);
+            if (selectedIndex < 0)
+            {
+                return;
+            }
+
+            var selectedTable = document.Tables[selectedIndex].CreateTableModel();
+            LoadModel(selectedTable, dialog.FileName, isDirty: false, loadedDocument: document, selectedTableIndex: selectedIndex);
         }
         catch (Exception ex)
         {
@@ -315,10 +330,18 @@ public partial class MainWindow : System.Windows.Window
             var updated = BuildModelFromGrid();
             _editSession.ReplaceCurrent(updated, recordHistory: false);
 
-            var markdown = GfmTableSerializer.Serialize(_editSession.Current);
+            var markdown = _loadedDocument is not null && _selectedTableIndex >= 0
+                ? _loadedDocument.ReplaceTable(_selectedTableIndex, _editSession.Current)
+                : GfmTableSerializer.Serialize(_editSession.Current);
+
             File.WriteAllText(path, markdown);
 
             _currentFilePath = path;
+            _loadedDocument = MarkdownDocument.Parse(markdown);
+            _selectedTableIndex =
+                _loadedDocument.Tables.Count == 0
+                    ? -1
+                    : Math.Clamp(_selectedTableIndex, 0, _loadedDocument.Tables.Count - 1);
             _isDirty = false;
             UpdateUiState();
             return true;
@@ -335,7 +358,12 @@ public partial class MainWindow : System.Windows.Window
         }
     }
 
-    private void LoadModel(TableModel parsed, string? path, bool isDirty = false)
+    private void LoadModel(
+        TableModel parsed,
+        string? path,
+        bool isDirty = false,
+        MarkdownDocument? loadedDocument = null,
+        int selectedTableIndex = -1)
     {
         var normalized = CloneAndNormalize(parsed);
         _editSession.ReplaceCurrent(normalized, recordHistory: false);
@@ -343,6 +371,10 @@ public partial class MainWindow : System.Windows.Window
         _currentFilePath = path;
         _isDirty = isDirty;
 
+        _loadedDocument = loadedDocument;
+        _selectedTableIndex = selectedTableIndex;
+
+        ClearSortViewInternal();
         BindModelToGrid(_editSession.Current);
         UpdateUiState();
     }
@@ -410,6 +442,8 @@ public partial class MainWindow : System.Windows.Window
             {
                 column.DisplayIndex = Math.Clamp(column.DisplayIndex, 0, TableGrid.Columns.Count - 1);
             }
+
+            ApplySortViewToGrid();
         }
         finally
         {
@@ -532,6 +566,108 @@ public partial class MainWindow : System.Windows.Window
         return value is Alignment alignment ? alignment : Alignment.None;
     }
 
+    private void ApplySortViewToGrid()
+    {
+        if (string.IsNullOrWhiteSpace(_activeSortColumnName) || !_tableData.Columns.Contains(_activeSortColumnName))
+        {
+            _tableData.DefaultView.Sort = string.Empty;
+            return;
+        }
+
+        var escapedColumn = _activeSortColumnName.Replace("]", "]]", StringComparison.Ordinal);
+        var direction = _activeSortAscending ? "ASC" : "DESC";
+        _tableData.DefaultView.Sort = $"[{escapedColumn}] {direction}";
+    }
+
+    private void ClearSortViewInternal()
+    {
+        _activeSortColumnName = null;
+        _activeSortAscending = true;
+        _tableData.DefaultView.Sort = string.Empty;
+    }
+
+    private void ClearSortView()
+    {
+        ClearSortViewInternal();
+        UpdateUiState();
+    }
+
+    private void SetSortViewOnCurrentColumn(bool ascending)
+    {
+        var displayIndex = GetCurrentColumnDisplayIndex();
+        if (displayIndex < 0)
+        {
+            return;
+        }
+
+        if (!TryGetColumnNameByDisplayIndex(displayIndex, out var columnName))
+        {
+            return;
+        }
+
+        _activeSortColumnName = columnName;
+        _activeSortAscending = ascending;
+        ApplySortViewToGrid();
+        UpdateUiState();
+    }
+
+    private void ApplySortViewToTable()
+    {
+        if (string.IsNullOrWhiteSpace(_activeSortColumnName) || _tableData.DefaultView.Count == 0)
+        {
+            return;
+        }
+
+        var before = BuildModelFromGrid();
+        var sorted = BuildModelFromCurrentViewOrder();
+
+        if (before.ContentEquals(sorted))
+        {
+            return;
+        }
+
+        _editSession.ReplaceCurrent(before, recordHistory: false);
+        _editSession.ReplaceCurrent(sorted, recordHistory: true);
+
+        ClearSortViewInternal();
+        BindModelToGrid(_editSession.Current);
+        MarkDirty();
+    }
+
+    private TableModel BuildModelFromCurrentViewOrder()
+    {
+        var orderedColumnNames = GetOrderedColumnNames();
+        var columnCount = orderedColumnNames.Count;
+
+        var headers = new List<string>(capacity: columnCount);
+        var alignments = new List<Alignment>(capacity: columnCount);
+
+        foreach (var columnName in orderedColumnNames)
+        {
+            var gridColumn = FindGridColumnByName(columnName);
+            var header = gridColumn?.Header?.ToString();
+
+            headers.Add(string.IsNullOrWhiteSpace(header) ? columnName : header);
+            alignments.Add(GetAlignmentForColumn(columnName));
+        }
+
+        var rows = new List<List<string>>(capacity: _tableData.DefaultView.Count);
+        foreach (DataRowView rowView in _tableData.DefaultView)
+        {
+            var values = new List<string>(capacity: columnCount);
+            foreach (var columnName in orderedColumnNames)
+            {
+                values.Add(rowView.Row[columnName]?.ToString() ?? string.Empty);
+            }
+
+            rows.Add(values);
+        }
+
+        var model = new TableModel(headers, alignments, rows);
+        model.NormalizeInPlace(columnCount);
+        return model;
+    }
+
     private void CommitPendingEdit()
     {
         TableGrid.CommitEdit(DataGridEditingUnit.Cell, true);
@@ -580,10 +716,16 @@ public partial class MainWindow : System.Windows.Window
         Title = $"{(_isDirty ? "*" : string.Empty)}{fileLabel} - {AppName}";
 
         var location = _currentFilePath ?? "No file loaded";
+        var tableLabel = _loadedDocument is not null && _selectedTableIndex >= 0
+            ? $" · Table {_selectedTableIndex + 1} of {_loadedDocument.Tables.Count}"
+            : string.Empty;
         var sizeLabel = $"{_tableData.Rows.Count} rows × {_tableData.Columns.Count} columns";
+        var sortLabel = !string.IsNullOrWhiteSpace(_activeSortColumnName)
+            ? $" · Sort view: {_activeSortColumnName} {(_activeSortAscending ? "↑" : "↓")}"
+            : string.Empty;
         var dirtyLabel = _isDirty ? " · Unsaved changes" : string.Empty;
 
-        StatusTextBlock.Text = $"{location} · {sizeLabel}{dirtyLabel}";
+        StatusTextBlock.Text = $"{location}{tableLabel} · {sizeLabel}{sortLabel}{dirtyLabel}";
         CommandManager.InvalidateRequerySuggested();
     }
 
@@ -917,6 +1059,247 @@ public partial class MainWindow : System.Windows.Window
         return dialog.ShowDialog() == true ? textBox.Text : null;
     }
 
+    private int PromptForTableSelection(IReadOnlyList<MarkdownTableBlock> tables)
+    {
+        if (tables.Count <= 1)
+        {
+            return tables.Count == 1 ? 0 : -1;
+        }
+
+        var dialog = new System.Windows.Window
+        {
+            Title = "Select Table to Edit",
+            Owner = this,
+            WindowStartupLocation = System.Windows.WindowStartupLocation.CenterOwner,
+            SizeToContent = System.Windows.SizeToContent.WidthAndHeight,
+            ResizeMode = System.Windows.ResizeMode.CanResize,
+            MinWidth = 520,
+            MinHeight = 320,
+            ShowInTaskbar = false
+        };
+
+        var root = new DockPanel
+        {
+            Margin = new System.Windows.Thickness(14)
+        };
+
+        var helpText = new TextBlock
+        {
+            Text = "This file contains multiple tables. Choose one to edit:",
+            Margin = new System.Windows.Thickness(0, 0, 0, 8)
+        };
+        DockPanel.SetDock(helpText, Dock.Top);
+        root.Children.Add(helpText);
+
+        var listBox = new ListBox
+        {
+            MinHeight = 180,
+            ItemsSource = tables.Select(t => t.Preview).ToList()
+        };
+        listBox.SelectedIndex = 0;
+        root.Children.Add(listBox);
+
+        var previewBlock = new TextBlock
+        {
+            Margin = new System.Windows.Thickness(0, 8, 0, 12),
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = System.Windows.Media.Brushes.DimGray
+        };
+
+        void RefreshPreview()
+        {
+            var selected = listBox.SelectedIndex;
+            if (selected < 0 || selected >= tables.Count)
+            {
+                previewBlock.Text = string.Empty;
+                return;
+            }
+
+            var rawLines = tables[selected].RawText
+                .Replace("\r\n", "\n", StringComparison.Ordinal)
+                .Replace('\r', '\n')
+                .Split('\n', StringSplitOptions.None)
+                .Where(line => !string.IsNullOrWhiteSpace(line))
+                .Take(4)
+                .ToList();
+
+            previewBlock.Text = rawLines.Count == 0
+                ? "Preview unavailable"
+                : $"Preview:\n{string.Join("\n", rawLines)}";
+        }
+
+        listBox.SelectionChanged += (_, _) => RefreshPreview();
+        RefreshPreview();
+
+        DockPanel.SetDock(previewBlock, Dock.Bottom);
+        root.Children.Add(previewBlock);
+
+        var buttonRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Right
+        };
+
+        var openButton = new Button
+        {
+            Content = "Open",
+            IsDefault = true,
+            MinWidth = 84,
+            Margin = new System.Windows.Thickness(0, 0, 8, 0)
+        };
+
+        var cancelButton = new Button
+        {
+            Content = "Cancel",
+            IsCancel = true,
+            MinWidth = 84
+        };
+
+        openButton.Click += (_, _) => dialog.DialogResult = true;
+        buttonRow.Children.Add(openButton);
+        buttonRow.Children.Add(cancelButton);
+
+        DockPanel.SetDock(buttonRow, Dock.Bottom);
+        root.Children.Add(buttonRow);
+
+        dialog.Content = root;
+
+        if (dialog.ShowDialog() != true)
+        {
+            return -1;
+        }
+
+        return listBox.SelectedIndex;
+    }
+
+    private sealed record FindReplaceRequest(string Find, string Replace, bool MatchCase);
+
+    private FindReplaceRequest? PromptForFindReplace()
+    {
+        var dialog = new System.Windows.Window
+        {
+            Title = "Find / Replace",
+            Owner = this,
+            WindowStartupLocation = System.Windows.WindowStartupLocation.CenterOwner,
+            SizeToContent = System.Windows.SizeToContent.WidthAndHeight,
+            ResizeMode = System.Windows.ResizeMode.NoResize,
+            WindowStyle = System.Windows.WindowStyle.ToolWindow,
+            ShowInTaskbar = false
+        };
+
+        var panel = new StackPanel
+        {
+            Margin = new System.Windows.Thickness(14),
+            Orientation = Orientation.Vertical,
+            MinWidth = 360
+        };
+
+        panel.Children.Add(new TextBlock { Text = "Find:" });
+        var findTextBox = new TextBox
+        {
+            Margin = new System.Windows.Thickness(0, 4, 0, 10)
+        };
+        panel.Children.Add(findTextBox);
+
+        panel.Children.Add(new TextBlock { Text = "Replace with:" });
+        var replaceTextBox = new TextBox
+        {
+            Margin = new System.Windows.Thickness(0, 4, 0, 10)
+        };
+        panel.Children.Add(replaceTextBox);
+
+        var matchCaseCheckbox = new CheckBox
+        {
+            Content = "Match case",
+            Margin = new System.Windows.Thickness(0, 0, 0, 12)
+        };
+        panel.Children.Add(matchCaseCheckbox);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Right
+        };
+
+        var replaceAllButton = new Button
+        {
+            Content = "Replace All",
+            IsDefault = true,
+            MinWidth = 96,
+            Margin = new System.Windows.Thickness(0, 0, 8, 0)
+        };
+
+        var cancelButton = new Button
+        {
+            Content = "Cancel",
+            IsCancel = true,
+            MinWidth = 84
+        };
+
+        replaceAllButton.Click += (_, _) =>
+        {
+            if (string.IsNullOrEmpty(findTextBox.Text))
+            {
+                System.Windows.MessageBox.Show(
+                    dialog,
+                    "Find text cannot be empty.",
+                    AppName,
+                    System.Windows.MessageBoxButton.OK,
+                    System.Windows.MessageBoxImage.Information);
+                return;
+            }
+
+            dialog.DialogResult = true;
+        };
+
+        buttons.Children.Add(replaceAllButton);
+        buttons.Children.Add(cancelButton);
+        panel.Children.Add(buttons);
+
+        dialog.Content = panel;
+
+        dialog.Loaded += (_, _) => findTextBox.Focus();
+
+        if (dialog.ShowDialog() != true)
+        {
+            return null;
+        }
+
+        return new FindReplaceRequest(
+            findTextBox.Text,
+            replaceTextBox.Text,
+            matchCaseCheckbox.IsChecked == true);
+    }
+
+    private void FindReplaceAllInCurrentTable()
+    {
+        var request = PromptForFindReplace();
+        if (request is null)
+        {
+            return;
+        }
+
+        CommitPendingEdit();
+
+        var before = BuildModelFromGrid();
+        var updated = before.Clone();
+        var comparison = request.MatchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+        var replacements = TableFindReplace.ReplaceAllCells(updated, request.Find, request.Replace, comparison);
+        if (replacements == 0)
+        {
+            StatusTextBlock.Text = "Find/replace: no matches found";
+            return;
+        }
+
+        _editSession.ReplaceCurrent(before, recordHistory: false);
+        _editSession.ReplaceCurrent(updated, recordHistory: true);
+
+        BindModelToGrid(_editSession.Current);
+        MarkDirty();
+        StatusTextBlock.Text = $"Replaced {replacements} occurrence(s)";
+    }
+
     private void TableGrid_AutoGeneratingColumn(object? sender, DataGridAutoGeneratingColumnEventArgs e)
     {
         if (_tableData.Columns.Contains(e.PropertyName))
@@ -991,6 +1374,13 @@ public partial class MainWindow : System.Windows.Window
         if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.C)
         {
             CopyAsMarkdownToClipboard();
+            e.Handled = true;
+            return;
+        }
+
+        if (modifiers == ModifierKeys.Control && e.Key == Key.H)
+        {
+            FindReplaceAllInCurrentTable();
             e.Handled = true;
             return;
         }
@@ -1114,6 +1504,8 @@ public partial class MainWindow : System.Windows.Window
 
     private void CopyAsMarkdownMenuItem_Click(object sender, RoutedEventArgs e) => CopyAsMarkdownToClipboard();
 
+    private void FindReplaceMenuItem_Click(object sender, RoutedEventArgs e) => FindReplaceAllInCurrentTable();
+
     private void InsertRowAboveMenuItem_Click(object sender, RoutedEventArgs e) => InsertRowAbove();
 
     private void InsertRowBelowMenuItem_Click(object sender, RoutedEventArgs e) => InsertRowBelow();
@@ -1143,6 +1535,14 @@ public partial class MainWindow : System.Windows.Window
     private void AlignRightMenuItem_Click(object sender, RoutedEventArgs e) => SetCurrentColumnAlignment(Alignment.Right);
 
     private void AlignNoneMenuItem_Click(object sender, RoutedEventArgs e) => SetCurrentColumnAlignment(Alignment.None);
+
+    private void SortViewAscendingMenuItem_Click(object sender, RoutedEventArgs e) => SetSortViewOnCurrentColumn(ascending: true);
+
+    private void SortViewDescendingMenuItem_Click(object sender, RoutedEventArgs e) => SetSortViewOnCurrentColumn(ascending: false);
+
+    private void ApplySortViewMenuItem_Click(object sender, RoutedEventArgs e) => ApplySortViewToTable();
+
+    private void ClearSortViewMenuItem_Click(object sender, RoutedEventArgs e) => ClearSortView();
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
