@@ -6,6 +6,7 @@
         Width="960"
         MinHeight="420"
         MinWidth="700"
+        Loaded="Window_Loaded"
         Closing="Window_Closing">
   <Window.Resources>
     <ContextMenu x:Key="GridContextMenu">
@@ -54,6 +55,8 @@
         <MenuItem Command="ApplicationCommands.Save" Header="_Save" InputGestureText="Ctrl+S" />
         <MenuItem Header="_Export CSV..." Click="ExportCsvMenuItem_Click" />
         <Separator />
+        <MenuItem Header="Local _AI Settings..." Click="LocalAiSettingsMenuItem_Click" />
+        <Separator />
         <MenuItem Header="E_xit" Click="ExitMenuItem_Click" />
       </MenuItem>
 
@@ -70,6 +73,12 @@
         <Separator />
         <MenuItem Header="Insert Column Right" InputGestureText="Ctrl+Shift+Plus" Click="InsertColumnRightMenuItem_Click" />
         <MenuItem Header="Delete Column" InputGestureText="Ctrl+Shift+Minus" Click="DeleteColumnMenuItem_Click" />
+      </MenuItem>
+
+      <MenuItem x:Name="AiMenuItem" Header="_AI" Visibility="Collapsed">
+        <MenuItem Header="Generate Table..." Click="GenerateTableMenuItem_Click" />
+        <MenuItem Header="Clean Up Current Column..." Click="CleanColumnMenuItem_Click" />
+        <MenuItem Header="Suggest Headers" Click="SuggestHeadersMenuItem_Click" />
       </MenuItem>
     </Menu>
 
