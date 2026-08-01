@@ -36,12 +36,14 @@ GridQuill fixes all of that by giving you a spreadsheet view over the *same* Mar
 1. Download the latest `GridQuill-Setup.exe` (or the portable `.zip`) from the Releases page.
 2. Run the installer (or unzip the portable build) and launch **GridQuill**.
 3. `File → Open` a `.md` file, or paste a Markdown table directly with `Ctrl+V`.
-4. GridQuill parses the first table it finds and shows it in the grid. Edit cells like a spreadsheet:
+4. If the file contains multiple tables, GridQuill shows a picker with previews so you can choose which one to edit.
+5. Edit cells like a spreadsheet:
    - `Tab` / `Shift+Tab` — move between cells
    - `Enter` — next row
    - `Ctrl+Plus` / `Ctrl+Minus` — insert / delete row or column
-   - Right-click a column header — set alignment or rename
-5. `File → Save` (or `Ctrl+S`) writes the table back as clean, aligned GFM. Or `Ctrl+Shift+C` to copy the Markdown to your clipboard.
+   - Right-click a column header — set alignment, table sort-view, or rename
+   - `Ctrl+H` — find/replace across all cells in the current table
+6. `File → Save` (or `Ctrl+S`) replaces only the selected table block, preserving surrounding prose and other tables. Or `Ctrl+Shift+C` to copy the current table Markdown to your clipboard.
 
 ### Portable / no-install
 
