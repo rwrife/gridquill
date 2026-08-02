@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Data;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -35,6 +36,10 @@ public partial class MainWindow : System.Windows.Window
 
     private string? _activeSortColumnName;
     private bool _activeSortAscending = true;
+
+    private readonly LocalAiClient _localAiClient = new();
+    private LocalAiAppSettings _localAiSettings = LocalAiAppSettings.Disabled;
+    private bool _isLocalAiAvailable;
 
     public MainWindow()
     {
@@ -84,6 +89,420 @@ public partial class MainWindow : System.Windows.Window
         InputBindings.Add(new KeyBinding(
             ApplicationCommands.Redo,
             new KeyGesture(Key.Z, ModifierKeys.Control | ModifierKeys.Shift)));
+    }
+
+    private async void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        _localAiSettings = LoadLocalAiSettings();
+        await RefreshLocalAiAvailabilityAsync(reportUnavailable: false);
+    }
+
+    private LocalAiAppSettings LoadLocalAiSettings()
+    {
+        try
+        {
+            var path = GetLocalAiSettingsPath();
+            if (!File.Exists(path))
+            {
+                return LocalAiAppSettings.Disabled;
+            }
+
+            var json = File.ReadAllText(path);
+            var payload = JsonSerializer.Deserialize<LocalAiSettingsFile>(json, new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true
+            });
+
+            return new LocalAiAppSettings(payload?.Endpoint ?? string.Empty, payload?.Model ?? string.Empty);
+        }
+        catch
+        {
+            return LocalAiAppSettings.Disabled;
+        }
+    }
+
+    private void SaveLocalAiSettings(LocalAiAppSettings settings)
+    {
+        var path = GetLocalAiSettingsPath();
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var payload = new LocalAiSettingsFile
+        {
+            Endpoint = settings.Endpoint,
+            Model = settings.Model
+        };
+
+        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
+        {
+            WriteIndented = true
+        });
+
+        File.WriteAllText(path, json);
+    }
+
+    private static string GetLocalAiSettingsPath()
+    {
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var root = string.IsNullOrWhiteSpace(appData)
+            ? AppContext.BaseDirectory
+            : Path.Combine(appData, AppName);
+
+        return Path.Combine(root, "local-ai.json");
+    }
+
+    private async Task RefreshLocalAiAvailabilityAsync(bool reportUnavailable)
+    {
+        if (!_localAiSettings.IsConfigured)
+        {
+            _isLocalAiAvailable = false;
+            ApplyLocalAiMenuVisibility();
+            return;
+        }
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            _isLocalAiAvailable = await _localAiClient.IsAvailableAsync(_localAiSettings.ToCoreConfiguration(), cts.Token);
+        }
+        catch
+        {
+            _isLocalAiAvailable = false;
+        }
+
+        ApplyLocalAiMenuVisibility();
+
+        if (reportUnavailable && !_isLocalAiAvailable)
+        {
+            StatusTextBlock.Text = "Local AI is configured but currently unavailable; AI actions are hidden.";
+        }
+    }
+
+    private void ApplyLocalAiMenuVisibility()
+    {
+        AiMenuItem.Visibility = _isLocalAiAvailable ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async Task<bool> EnsureLocalAiReadyAsync()
+    {
+        if (_isLocalAiAvailable)
+        {
+            return true;
+        }
+
+        await RefreshLocalAiAvailabilityAsync(reportUnavailable: true);
+        if (_isLocalAiAvailable)
+        {
+            return true;
+        }
+
+        System.Windows.MessageBox.Show(
+            this,
+            "Local AI is not available. Configure a localhost endpoint and model in File → Local AI Settings.",
+            AppName,
+            System.Windows.MessageBoxButton.OK,
+            System.Windows.MessageBoxImage.Information);
+
+        return false;
+    }
+
+    private async Task GenerateTableFromLocalAiAsync()
+    {
+        if (!await EnsureLocalAiReadyAsync())
+        {
+            return;
+        }
+
+        var prompt = PromptForText(
+            "Generate Table",
+            "Describe the table to generate (local AI, localhost only):",
+            string.Empty);
+
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            return;
+        }
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var generated = await _localAiClient.GenerateTableAsync(_localAiSettings.ToCoreConfiguration(), prompt, cts.Token);
+            ReplaceTableWithModel(generated, "Generated table using local AI");
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"Failed to generate table with local AI:\n{ex.Message}",
+                AppName,
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Error);
+        }
+    }
+
+    private async Task CleanCurrentColumnWithLocalAiAsync()
+    {
+        if (!await EnsureLocalAiReadyAsync())
+        {
+            return;
+        }
+
+        var displayIndex = GetCurrentColumnDisplayIndex();
+        if (displayIndex < 0 || !TryGetColumnNameByDisplayIndex(displayIndex, out var columnName))
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                "Select a column first, then run Clean Up Current Column.",
+                AppName,
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Information);
+            return;
+        }
+
+        try
+        {
+            CommitPendingEdit();
+            var before = BuildModelFromGrid();
+            var values = before.Rows
+                .Select(row => displayIndex < row.Count ? row[displayIndex] : string.Empty)
+                .ToList();
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var cleaned = await _localAiClient.CleanColumnAsync(
+                _localAiSettings.ToCoreConfiguration(),
+                columnName,
+                values,
+                cts.Token);
+
+            var updated = before.Clone();
+            for (var i = 0; i < updated.Rows.Count && i < cleaned.Count; i++)
+            {
+                updated.Rows[i][displayIndex] = cleaned[i];
+            }
+
+            ReplaceTableWithModel(updated, $"Cleaned column '{columnName}' using local AI");
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"Failed to clean column with local AI:\n{ex.Message}",
+                AppName,
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Error);
+        }
+    }
+
+    private async Task SuggestHeadersWithLocalAiAsync()
+    {
+        if (!await EnsureLocalAiReadyAsync())
+        {
+            return;
+        }
+
+        try
+        {
+            CommitPendingEdit();
+            var before = BuildModelFromGrid();
+            var columnCount = before.ColumnCount;
+            if (columnCount == 0)
+            {
+                return;
+            }
+
+            var sampleRows = before.Rows
+                .Select(static row => (IReadOnlyList<string>)row)
+                .ToList();
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var suggested = await _localAiClient.SuggestHeadersAsync(
+                _localAiSettings.ToCoreConfiguration(),
+                sampleRows,
+                columnCount,
+                cts.Token);
+
+            var updated = before.Clone();
+            for (var i = 0; i < columnCount && i < suggested.Count; i++)
+            {
+                updated.Headers[i] = suggested[i];
+            }
+
+            ReplaceTableWithModel(updated, "Suggested headers using local AI");
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"Failed to suggest headers with local AI:\n{ex.Message}",
+                AppName,
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Error);
+        }
+    }
+
+    private void ReplaceTableWithModel(TableModel updated, string successStatus)
+    {
+        CommitPendingEdit();
+
+        var before = BuildModelFromGrid();
+        updated.NormalizeInPlace();
+
+        if (before.ContentEquals(updated))
+        {
+            StatusTextBlock.Text = "Local AI completed, but no table changes were needed.";
+            return;
+        }
+
+        _editSession.ReplaceCurrent(before, recordHistory: false);
+        _editSession.ReplaceCurrent(updated, recordHistory: true);
+
+        ClearSortViewInternal();
+        BindModelToGrid(_editSession.Current);
+        MarkDirty();
+        StatusTextBlock.Text = successStatus;
+    }
+
+    private void OpenLocalAiSettingsDialog()
+    {
+        var updated = PromptForLocalAiSettings(_localAiSettings);
+        if (updated is null)
+        {
+            return;
+        }
+
+        _localAiSettings = updated;
+        SaveLocalAiSettings(_localAiSettings);
+        _ = RefreshLocalAiAvailabilityAsync(reportUnavailable: _localAiSettings.IsConfigured);
+    }
+
+    private LocalAiAppSettings? PromptForLocalAiSettings(LocalAiAppSettings current)
+    {
+        var dialog = new System.Windows.Window
+        {
+            Title = "Local AI Settings",
+            Owner = this,
+            WindowStartupLocation = System.Windows.WindowStartupLocation.CenterOwner,
+            SizeToContent = System.Windows.SizeToContent.WidthAndHeight,
+            ResizeMode = System.Windows.ResizeMode.NoResize,
+            ShowInTaskbar = false
+        };
+
+        var panel = new StackPanel
+        {
+            Margin = new System.Windows.Thickness(14),
+            Orientation = Orientation.Vertical,
+            MinWidth = 480
+        };
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = "All AI requests stay local. Endpoint host must be localhost / 127.0.0.1 / ::1.",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new System.Windows.Thickness(0, 0, 0, 10)
+        });
+
+        panel.Children.Add(new TextBlock { Text = "Endpoint:" });
+        var endpointTextBox = new TextBox
+        {
+            Text = current.Endpoint,
+            Margin = new System.Windows.Thickness(0, 4, 0, 10)
+        };
+        panel.Children.Add(endpointTextBox);
+
+        panel.Children.Add(new TextBlock { Text = "Model:" });
+        var modelTextBox = new TextBox
+        {
+            Text = current.Model,
+            Margin = new System.Windows.Thickness(0, 4, 0, 12)
+        };
+        panel.Children.Add(modelTextBox);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Right
+        };
+
+        var saveButton = new Button
+        {
+            Content = "Save",
+            IsDefault = true,
+            MinWidth = 84,
+            Margin = new System.Windows.Thickness(0, 0, 8, 0)
+        };
+
+        var disableButton = new Button
+        {
+            Content = "Disable AI",
+            MinWidth = 96,
+            Margin = new System.Windows.Thickness(0, 0, 8, 0)
+        };
+
+        var cancelButton = new Button
+        {
+            Content = "Cancel",
+            IsCancel = true,
+            MinWidth = 84
+        };
+
+        LocalAiAppSettings? result = null;
+
+        saveButton.Click += (_, _) =>
+        {
+            var endpoint = endpointTextBox.Text.Trim();
+            var model = modelTextBox.Text.Trim();
+
+            if (endpoint.Length == 0 && model.Length == 0)
+            {
+                result = LocalAiAppSettings.Disabled;
+                dialog.DialogResult = true;
+                return;
+            }
+
+            if (endpoint.Length == 0 || model.Length == 0)
+            {
+                System.Windows.MessageBox.Show(
+                    dialog,
+                    "Provide both endpoint and model (or leave both blank to disable AI).",
+                    AppName,
+                    System.Windows.MessageBoxButton.OK,
+                    System.Windows.MessageBoxImage.Information);
+                return;
+            }
+
+            if (!LocalAiEndpoint.TryBuildChatCompletionsUri(endpoint, out _, out var error))
+            {
+                System.Windows.MessageBox.Show(
+                    dialog,
+                    error ?? "Invalid local endpoint.",
+                    AppName,
+                    System.Windows.MessageBoxButton.OK,
+                    System.Windows.MessageBoxImage.Warning);
+                return;
+            }
+
+            result = new LocalAiAppSettings(endpoint, model);
+            dialog.DialogResult = true;
+        };
+
+        disableButton.Click += (_, _) =>
+        {
+            result = LocalAiAppSettings.Disabled;
+            dialog.DialogResult = true;
+        };
+
+        buttons.Children.Add(saveButton);
+        buttons.Children.Add(disableButton);
+        buttons.Children.Add(cancelButton);
+        panel.Children.Add(buttons);
+
+        dialog.Content = panel;
+        dialog.Loaded += (_, _) => endpointTextBox.Focus();
+
+        return dialog.ShowDialog() == true ? result : null;
     }
 
     private void OpenFromDialog()
@@ -1506,6 +1925,14 @@ public partial class MainWindow : System.Windows.Window
 
     private void FindReplaceMenuItem_Click(object sender, RoutedEventArgs e) => FindReplaceAllInCurrentTable();
 
+    private void LocalAiSettingsMenuItem_Click(object sender, RoutedEventArgs e) => OpenLocalAiSettingsDialog();
+
+    private async void GenerateTableMenuItem_Click(object sender, RoutedEventArgs e) => await GenerateTableFromLocalAiAsync();
+
+    private async void CleanColumnMenuItem_Click(object sender, RoutedEventArgs e) => await CleanCurrentColumnWithLocalAiAsync();
+
+    private async void SuggestHeadersMenuItem_Click(object sender, RoutedEventArgs e) => await SuggestHeadersWithLocalAiAsync();
+
     private void InsertRowAboveMenuItem_Click(object sender, RoutedEventArgs e) => InsertRowAbove();
 
     private void InsertRowBelowMenuItem_Click(object sender, RoutedEventArgs e) => InsertRowBelow();
@@ -1543,6 +1970,22 @@ public partial class MainWindow : System.Windows.Window
     private void ApplySortViewMenuItem_Click(object sender, RoutedEventArgs e) => ApplySortViewToTable();
 
     private void ClearSortViewMenuItem_Click(object sender, RoutedEventArgs e) => ClearSortView();
+
+    private sealed record LocalAiAppSettings(string Endpoint, string Model)
+    {
+        public static LocalAiAppSettings Disabled { get; } = new(string.Empty, string.Empty);
+
+        public bool IsConfigured => !string.IsNullOrWhiteSpace(Endpoint) && !string.IsNullOrWhiteSpace(Model);
+
+        public LocalAiConfiguration ToCoreConfiguration() => new(Endpoint.Trim(), Model.Trim());
+    }
+
+    private sealed class LocalAiSettingsFile
+    {
+        public string Endpoint { get; init; } = string.Empty;
+
+        public string Model { get; init; } = string.Empty;
+    }
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
