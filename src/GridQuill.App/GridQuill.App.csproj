@@ -6,6 +6,18 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+
+    <AssemblyName>GridQuill</AssemblyName>
+    <ApplicationIcon>Assets\GridQuill.ico</ApplicationIcon>
+    <Company>rwrife</Company>
+    <Authors>rwrife</Authors>
+    <Product>GridQuill</Product>
+    <Description>Windows spreadsheet-style editor for Markdown tables.</Description>
+    <Version>0.1.0</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <InformationalVersion>0.1.0</InformationalVersion>
+    <NeutralLanguage>en-US</NeutralLanguage>
   </PropertyGroup>
 
   <ItemGroup>

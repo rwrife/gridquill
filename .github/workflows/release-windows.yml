@@ -1,0 +1,124 @@
+name: Release Windows artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Derive release version values
+        id: version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag) {
+            $tag = "dev"
+          }
+
+          $appVersion = if ($tag.StartsWith("v")) { $tag.Substring(1) } else { $tag }
+          if ($appVersion -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$') {
+            $appVersion = "0.1.0"
+          }
+
+          $parts = $appVersion.Split('.')
+          while ($parts.Count -lt 4) {
+            $parts += "0"
+          }
+          $fileVersion = ($parts[0..3] -join '.')
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "app_version=$appVersion" >> $env:GITHUB_OUTPUT
+          "file_version=$fileVersion" >> $env:GITHUB_OUTPUT
+
+      - name: Restore dependencies
+        run: dotnet restore GridQuill.sln
+
+      - name: Run tests
+        run: dotnet test tests/GridQuill.Core.Tests/GridQuill.Core.Tests.csproj -c Release --no-restore
+
+      - name: Publish self-contained win-x64 build
+        shell: pwsh
+        run: |
+          $publishDir = Join-Path $env:GITHUB_WORKSPACE "artifacts/publish/win-x64"
+          New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
+
+          dotnet publish src/GridQuill.App/GridQuill.App.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -o $publishDir `
+            -p:PublishSingleFile=false `
+            -p:PublishReadyToRun=true `
+            -p:Version=${{ steps.version.outputs.app_version }} `
+            -p:AssemblyVersion=${{ steps.version.outputs.file_version }} `
+            -p:FileVersion=${{ steps.version.outputs.file_version }} `
+            -p:InformationalVersion=${{ steps.version.outputs.tag }}
+
+      - name: Build portable zip
+        shell: pwsh
+        run: |
+          $publishDir = Join-Path $env:GITHUB_WORKSPACE "artifacts/publish/win-x64"
+          $portableRoot = Join-Path $env:GITHUB_WORKSPACE "artifacts/portable/GridQuill"
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "artifacts/dist"
+
+          Remove-Item -Recurse -Force $portableRoot -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $portableRoot -Force | Out-Null
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+          Copy-Item (Join-Path $publishDir '*') $portableRoot -Recurse -Force
+          New-Item -ItemType File -Path (Join-Path $portableRoot 'portable.mode') -Force | Out-Null
+
+          $zipPath = Join-Path $distDir 'GridQuill-portable-win-x64.zip'
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path (Join-Path $portableRoot '*') -DestinationPath $zipPath -CompressionLevel Optimal
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer (.exe)
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after Inno Setup install."
+          }
+
+          $publishDir = Join-Path $env:GITHUB_WORKSPACE 'artifacts/publish/win-x64'
+          $distDir = Join-Path $env:GITHUB_WORKSPACE 'artifacts/dist'
+
+          & $iscc `
+            "packaging/GridQuill.iss" `
+            "/DAppVersion=${{ steps.version.outputs.app_version }}" `
+            "/DSourceDir=$publishDir" `
+            "/DOutputDir=$distDir"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gridquill-windows-release
+          path: artifacts/dist/*
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            artifacts/dist/GridQuill-Setup-win-x64.exe
+            artifacts/dist/GridQuill-portable-win-x64.zip

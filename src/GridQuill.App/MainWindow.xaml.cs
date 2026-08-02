@@ -146,11 +146,7 @@ public partial class MainWindow : System.Windows.Window
 
     private static string GetLocalAiSettingsPath()
     {
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        var root = string.IsNullOrWhiteSpace(appData)
-            ? AppContext.BaseDirectory
-            : Path.Combine(appData, AppName);
-
+        var root = AppStoragePaths.GetAppStorageRoot();
         return Path.Combine(root, "local-ai.json");
     }
 
