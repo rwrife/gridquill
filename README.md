@@ -47,7 +47,7 @@ GridQuill fixes all of that by giving you a spreadsheet view over the *same* Mar
 
 ### Portable / no-install
 
-GridQuill ships a portable build that runs from any folder with no admin rights — ideal for locked-down work machines. Settings live next to the executable.
+GridQuill ships a portable build that runs from any folder with no admin rights — ideal for locked-down work machines. The portable release includes a `portable.mode` marker so app settings are stored in a local `data/` folder beside the executable.
 
 ## Example workflow
 
